@@ -12,14 +12,25 @@
  *                  → 属于业务失败，必须**原样保留后端 message**，
  *                    既不跳转登录页，也不能套用「登录已失效」的文案，
  *                    否则用户会误以为自己的会话过期了。
+ *
+ * 访问日志（`/log` 隐藏页）：
+ *   每个请求成功后都会上报一条日志（谁 / 访问了什么 / 是否成功 / 后端返回什么 /
+ *   前端提交了什么）。上报走原生 fetch，见 utils/logReporter，
+ *   本文件的日志调用**不得**改变任何原有控制流。
  */
-import axios, { AxiosError, type AxiosInstance } from 'axios'
+import axios, {
+  AxiosError,
+  type AxiosInstance,
+  type InternalAxiosRequestConfig
+} from 'axios'
 import type { ApiError } from '@/types'
 import { getToken } from '@/utils/session'
 import { handleUnauthorized } from '@/utils/authRedirect'
+import { API_BASE_URL } from '@/utils/env'
+import { describeAction, reportLog } from '@/utils/logReporter'
 
 /** 后端 API 基础地址，默认走 /api（开发环境由 vite proxy 转发） */
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api'
+export { API_BASE_URL }
 
 /**
  * 认证接口白名单
@@ -108,6 +119,59 @@ export const isAbortError = (error: unknown): boolean => {
   return error instanceof Error && error.name === 'AbortError'
 }
 
+/* ---------------- 访问日志：请求耗时与上报 ---------------- */
+
+/**
+ * 请求开始时间
+ *
+ * 用 WeakMap 而不是往 config 上挂自定义字段：
+ * 不给 axios 类型加脏字段，也不会随请求对象泄漏。
+ */
+const requestStartTimes = new WeakMap<object, number>()
+
+interface LogResult {
+  ok: boolean
+  status?: number
+  errorCode?: string | number
+  /** 后端返回的错误信息（排查关键字段） */
+  errorMessage?: string
+  /** 后端返回的响应体 */
+  data?: unknown
+}
+
+/**
+ * 上报一次接口访问日志
+ *
+ * 约定：
+ * - 主动取消（CANCELLED）不算报错，不记录；
+ * - 日志上报失败由 reporter 静默兜住，这里不做任何 try/catch 包裹控制流；
+ * - `config.data` 在响应阶段可能已是 JSON 字符串（密码等敏感字段），
+ *   脱敏由 reporter 统一处理。
+ */
+const logRequest = (config: InternalAxiosRequestConfig | undefined, result: LogResult): void => {
+  if (!config) return
+
+  const path = config.url ?? ''
+  if (!path) return
+
+  const startAt = requestStartTimes.get(config) ?? 0
+  const method = (config.method ?? 'get').toUpperCase()
+
+  reportLog({
+    kind: 'request',
+    action: describeAction(method, path),
+    method,
+    path,
+    ok: result.ok,
+    statusCode: result.status ?? 0,
+    errorCode: result.errorCode,
+    errorMessage: result.errorMessage,
+    requestPayload: { params: config.params, body: config.data },
+    responseBody: result.data,
+    durationMs: startAt > 0 ? Date.now() - startAt : 0
+  })
+}
+
 export const http: AxiosInstance = axios.create({
   baseURL: API_BASE_URL,
   timeout: 20000,
@@ -122,26 +186,47 @@ http.interceptors.request.use((config) => {
   if (token) {
     config.headers.set('Authorization', `Bearer ${token}`)
   }
+
+  // 记录开始时间，供日志统计耗时
+  requestStartTimes.set(config, Date.now())
+
   return config
 })
 
 /** 响应拦截：直接返回业务数据，并把异常归一化为 ApiError */
 http.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    // 成功访问也记录（「谁在什么时候访问了什么」是排查的前提）
+    logRequest(response.config as InternalAxiosRequestConfig, {
+      ok: true,
+      status: response.status,
+      data: response.data
+    })
+
+    return response
+  },
   (error: unknown) => {
     if (axios.isCancel(error)) {
+      // 主动取消不算失败，不写日志
       return Promise.reject(createApiError('请求已取消', 'CANCELLED'))
     }
 
     if (error instanceof AxiosError) {
       // 网络异常 / 超时（产品书 §10 网络请求失败）
       if (!error.response) {
-        return Promise.reject(createApiError('网络异常，请重试', 'NETWORK_ERROR'))
+        const message = '网络异常，请重试'
+        logRequest(error.config as InternalAxiosRequestConfig | undefined, {
+          ok: false,
+          status: 0,
+          errorCode: 'NETWORK_ERROR',
+          errorMessage: message
+        })
+        return Promise.reject(createApiError(message, 'NETWORK_ERROR'))
       }
 
       const { status, data } = error.response as {
         status: number
-        data?: { message?: string; code?: string | number; field?: string }
+        data?: { message?: string; msg?: string; code?: string | number; field?: string }
       }
 
       // 401：区分「登录态失效」与「业务鉴权失败」（BUG-01）
@@ -154,16 +239,43 @@ http.interceptors.response.use(
           ? data?.message || '用户名或密码错误'
           : '登录已失效，请重新登录'
 
+        logRequest(error.config as InternalAxiosRequestConfig | undefined, {
+          ok: false,
+          status,
+          errorCode: data?.code ?? status,
+          errorMessage: message,
+          data
+        })
+
         return Promise.reject(
           createApiError(message, 401, data?.field, { unauthorized: !exempt })
         )
       }
 
+      // 兼容后端两种错误体字段命名（message / msg）
+      const message = data?.message || data?.msg || `请求失败（${status}）`
+
+      logRequest(error.config as InternalAxiosRequestConfig | undefined, {
+        ok: false,
+        status,
+        errorCode: data?.code ?? status,
+        errorMessage: message,
+        data
+      })
+
       return Promise.reject(
-        createApiError(data?.message || `请求失败（${status}）`, data?.code ?? status, data?.field)
+        createApiError(message, data?.code ?? status, data?.field)
       )
     }
 
-    return Promise.reject(createApiError('请求失败，请重试'))
+    const message = '请求失败，请重试'
+    logRequest(undefined, {
+      ok: false,
+      status: 0,
+      errorCode: 'UNKNOWN',
+      errorMessage: message
+    })
+
+    return Promise.reject(createApiError(message))
   }
 )

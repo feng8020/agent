@@ -60,8 +60,9 @@ import type {
   PreviewKind,
   RunStatus
 } from '@/types'
-import { API_BASE_URL, createApiError, http, normalizeId } from './request'
+import { API_BASE_URL, createApiError, http, isAbortError, normalizeId } from './request'
 import { getToken } from '@/utils/session'
+import { reportLog } from '@/utils/logReporter'
 
 export interface SendMessagePayload {
   conversationId: string
@@ -720,25 +721,62 @@ const consumeSse = async (
  * - 首帧 `event: started` 会带回 runId（onStarted 回调），停止时必须用它；
  * - 该会话已有任务在跑时后端返回 409，这里**不抛错**，而是返回 conflict +
  *   已有 runId，由上层转为订阅（避免重发消息导致重复执行）。
+ *
+ * 访问日志：聊天内容不走 axios，因此这里单独埋点，
+ * 把「用户输入了什么（prompt）」与「后端返回什么错」一并记录下来。
  */
 export const streamReply = async (
   options: StreamReplyOptions
 ): Promise<StreamReplyResult> => {
   const token = getToken()
-  const response = await fetch(`${API_BASE_URL}/chat/stream`, {
+  const startedAt = Date.now()
+  const attachments = toStreamAttachments(options.attachments)
+
+  /** 本次对话的日志上下文（不含偶发字段，避免每处重复） */
+  const logBase = {
+    kind: 'request' as const,
+    action: '发送消息（AI 流式回复）',
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-      ...(token ? { Authorization: `Bearer ${token}` } : {})
-    },
-    signal: options.signal,
-    body: JSON.stringify({
+    path: '/chat/stream',
+    conversationId: options.conversationId,
+    requestPayload: {
       message: options.prompt,
-      conversationId: toRequestId(options.conversationId),
-      attachments: toStreamAttachments(options.attachments)
+      conversationId: options.conversationId,
+      attachments
+    }
+  }
+
+  let response: Response
+
+  try {
+    response = await fetch(`${API_BASE_URL}/chat/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...(token ? { Authorization: `Bearer ${token}` } : {})
+      },
+      signal: options.signal,
+      body: JSON.stringify({
+        message: options.prompt,
+        conversationId: toRequestId(options.conversationId),
+        attachments
+      })
     })
-  })
+  } catch (error) {
+    // 用户主动中止（切换会话 / 停止生成）不算报错，不记日志
+    if (!isAbortError(error)) {
+      reportLog({
+        ...logBase,
+        ok: false,
+        statusCode: 0,
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: error instanceof Error ? error.message : '网络异常，无法建立 AI 连接',
+        durationMs: Date.now() - startedAt
+      })
+    }
+    throw error
+  }
 
   // 409：该会话已有任务在跑 → 不启动新 Agent，交给上层转订阅
   if (response.status === 409) {
@@ -753,10 +791,28 @@ export const streamReply = async (
       runId = ''
     }
 
+    reportLog({
+      ...logBase,
+      ok: false,
+      statusCode: 409,
+      errorCode: 'RUN_CONFLICT',
+      errorMessage: '该会话已有任务在执行，未启动新的生成',
+      durationMs: Date.now() - startedAt
+    })
+
     return { status: 'conflict', content: '', runId }
   }
 
   if (!response.ok || !response.body) {
+    reportLog({
+      ...logBase,
+      ok: false,
+      statusCode: response.status,
+      errorCode: response.status,
+      errorMessage: 'AI 回复失败，请重试',
+      durationMs: Date.now() - startedAt
+    })
+
     throw createApiError('AI 回复失败，请重试', response.status)
   }
 
@@ -774,8 +830,26 @@ export const streamReply = async (
 
   // 后端通过 error 事件报错：抛出统一 ApiError，由上层标记「生成失败」并提示
   if (result.errorMessage) {
+    reportLog({
+      ...logBase,
+      ok: false,
+      statusCode: response.status,
+      errorCode: 'STREAM_ERROR',
+      errorMessage: result.errorMessage,
+      durationMs: Date.now() - startedAt
+    })
+
     throw createApiError(result.errorMessage, 'STREAM_ERROR')
   }
+
+  reportLog({
+    ...logBase,
+    ok: true,
+    statusCode: response.status,
+    // 只记录体量与终态，不重复存整段回复（回复内容已在消息表里）
+    responseBody: { runStatus: runStatus || 'unknown', contentLength: result.content.length },
+    durationMs: Date.now() - startedAt
+  })
 
   return { status: 'done', content: result.content, runStatus }
 }
