@@ -1,5 +1,5 @@
 /**
- * 路由与登录守卫 —— 现有 AI Chat 应用（保持不变）
+ * 路由与登录守卫 —— 现有 AI Chat 应用
  *
  * - 公开：/login、/register
  * - 需登录：/chat（未登录重定向到 /login，不显示 403 页面）
@@ -7,8 +7,20 @@
  * 隐藏页（不提供任何界面入口，只能在地址栏手动输入）：
  * - /log                  访问日志（谁访问了什么 / 有没有报错 / 前端输入了什么）
  *
- * 说明：/log 需要登录，但不加任何导航按钮 —— 它是排查用的运维页面，
- * 不应该出现在产品界面上（需求明确「不在页面上显示」）。
+ * 关于 /log 的登录要求（重要，改动前请先看这段）：
+ *
+ *   该页面**不要求登录**。原因：日志是用来排查问题的，登录失败本身就是最需要
+ *   排查的场景之一；如果连日志页都要先登录，出问题时反而进不去看。
+ *   后端 `GET /api/log/list` 也已同步改为匿名可读（见 backend/API-log.md）。
+ *
+ *   ⚠️ 安全代价：能访问该端口的人都能看到所有用户的 username / IP /
+ *   请求参数（含聊天 prompt）与后端返回体。因此它**不提供任何界面入口**，
+ *   只在地址栏手动输入 `/#/log` 才能进。
+ *
+ *   若将来要收口为「必须登录」：
+ *     1. 给下面的 /log 路由加回 `meta: { requiresAuth: true }`
+ *     2. 后端 backend/router/log.go 给 GET /log/list 挂回 middleware.Auth()
+ *   两边必须同时改，只改一边会导致「页面进得去但接口 401」或反之。
  */
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
@@ -50,13 +62,12 @@ const routes: RouteRecordRaw[] = [
     /**
      * 访问日志（隐藏页）
      *
-     * 只能在地址栏输入 /#/log 进入，界面不提供任何入口。
-     * 需要登录：日志里含用户身份与请求内容，不能匿名查看。
+     * 只能在地址栏输入 `/#/log` 进入，界面不提供任何入口。
+     * 不设 requiresAuth：未登录也必须能打开（见文件顶部说明）。
      */
     path: '/log',
     name: 'log',
-    component: () => import('@/views/LogView.vue'),
-    meta: { requiresAuth: true }
+    component: () => import('@/views/LogView.vue')
   },
   {
     path: '/:pathMatch(.*)*',
